@@ -3,12 +3,19 @@
 // The list arrives in the link after "#" (never sent to any server), packed by
 // recipeplanner/phone.py: compact JSON, raw deflate, base64url. It is kept in this
 // phone's storage with the ticks, so the page works offline at the store.
+// The link may also hold the meal plan for the list's days, shown on the Meal plan tab.
 // This page makes no network calls of its own.
 "use strict";
 
 const FORMAT_VERSION = 1;
 const LIST_KEY = "rp.list";
 const TICKS_KEY = "rp.ticks";
+const TAB_KEY = "rp.tab";
+
+let tab = "list";      // the tab showing: "list" or "meals"
+let listCount = "";    // the header line for each tab
+let mealsCount = "";
+let anyTicked = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -86,18 +93,100 @@ async function receive(hash) {
   }
   save(LIST_KEY, list);
   save(TICKS_KEY, { id: list.id, keys: ticks });
+  localStorage.removeItem(TAB_KEY);  // a new list opens on the shopping list
   return "";
+}
+
+// The meal plan from the link, [[YYYY-MM-DD, [[meal, [text, ...]], ...]], ...], as
+// [{date, meals}], or null when the link had none (lists sent before it was added).
+function planOf(list) {
+  if (!Array.isArray(list.p)) return null;
+  const days = [];
+  for (const entry of list.p) {
+    const parts = Array.isArray(entry) && typeof entry[0] === "string" ? entry[0].split("-").map(Number) : [];
+    if (parts.length !== 3 || parts.some(isNaN)) continue;
+    const meals = Array.isArray(entry[1]) ? entry[1].filter((m) => Array.isArray(m) && Array.isArray(m[1])) : [];
+    days.push({ date: new Date(parts[0], parts[1] - 1, parts[2]), meals });  // local midnight, not UTC
+  }
+  return days.length ? days : null;
+}
+
+function renderMeals(plan) {
+  const root = $("meals");
+  const today = new Date().toDateString();
+  let count = 0;
+  for (const day of plan) {
+    const box = document.createElement("section");
+    box.className = "day";
+    const head = document.createElement("h2");
+    const name = document.createElement("span");
+    name.textContent = day.date.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+    head.append(name);
+    if (day.date.toDateString() === today) {
+      box.classList.add("today");
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = "Today";
+      head.append(tag);
+    }
+    box.append(head);
+    for (const [meal, items] of day.meals) {
+      if (!items.length) continue;
+      count += 1;
+      const row = document.createElement("div");
+      row.className = "meal";
+      const label = document.createElement("span");
+      label.className = "meal-name";
+      label.textContent = meal;
+      const names = document.createElement("ul");
+      for (const text of items) {
+        const li = document.createElement("li");
+        li.textContent = text;
+        names.append(li);
+      }
+      row.append(label, names);
+      box.append(row);
+    }
+    if (!box.querySelector(".meal")) {
+      const none = document.createElement("p");
+      none.className = "nothing";
+      none.textContent = "Nothing planned";
+      box.append(none);
+    }
+    root.append(box);
+  }
+  const n = plan.length;
+  mealsCount = `${n} day${n === 1 ? "" : "s"} · ${count} meal${count === 1 ? "" : "s"}`;
+}
+
+function updateHeader() {
+  const meals = tab === "meals";
+  $("title").textContent = meals ? "Meal plan" : "Shopping list";
+  $("count").textContent = meals ? mealsCount : listCount;
+  $("clear").hidden = meals || !anyTicked;
+}
+
+function showTab(name) {
+  tab = name;
+  for (const [button, panel] of [["tab-list", "list"], ["tab-meals", "meals"]]) {
+    $(button).setAttribute("aria-selected", String(panel === name));
+    $(panel).hidden = panel !== name;
+  }
+  updateHeader();
 }
 
 function render() {
   const list = load(LIST_KEY);
   const root = $("list");
   root.textContent = "";
+  $("meals").textContent = "";
+  listCount = mealsCount = "";
+  anyTicked = false;
   if (!list) {
     $("days").hidden = true;
     $("sent").hidden = true;
-    $("clear").hidden = true;
-    $("count").textContent = "";
+    $("tabs").hidden = true;
+    showTab("list");
     if ($("message").hidden) {
       showMessage("No list yet. In Recipe Planner, open the Shopping List tab, click “Send to phone”, " +
                   "and point your phone's camera at the code.");
@@ -148,6 +237,11 @@ function render() {
     root.append(box);
   });
   updateCounts();
+
+  const plan = planOf(list);
+  if (plan) renderMeals(plan);
+  $("tabs").hidden = !plan;
+  showTab(plan && localStorage.getItem(TAB_KEY) === "meals" ? "meals" : "list");
 }
 
 function updateCounts() {
@@ -161,10 +255,20 @@ function updateCounts() {
     box.querySelector(".left").textContent = left ? `${left} left` : "all done ✓";
     box.classList.toggle("all-done", left === 0);
   }
-  $("count").textContent = total === 0 ? "The list is empty."
+  listCount = total === 0 ? "The list is empty."
     : leftAll === 0 ? `All ${total} items done ✓`
     : `${leftAll} of ${total} item${total === 1 ? "" : "s"} left`;
-  $("clear").hidden = leftAll === total;
+  anyTicked = leftAll < total;
+  updateHeader();
+}
+
+for (const [button, name] of [["tab-list", "list"], ["tab-meals", "meals"]]) {
+  $(button).addEventListener("click", () => {
+    if (tab === name) return;
+    localStorage.setItem(TAB_KEY, name);
+    showTab(name);
+    window.scrollTo(0, 0);
+  });
 }
 
 $("clear").addEventListener("click", () => {

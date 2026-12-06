@@ -16,16 +16,23 @@
 </head>
 <body>
 <header class="bar">
-  <div class="bar-text">
-    <h1>Shopping list</h1>
-    <p id="count" class="count" aria-live="polite"></p>
+  <div class="bar-top">
+    <div class="bar-text">
+      <h1 id="title">Shopping list</h1>
+      <p id="count" class="count" aria-live="polite"></p>
+    </div>
+    <button id="clear" type="button" class="clear" hidden>Clear ticks</button>
   </div>
-  <button id="clear" type="button" class="clear" hidden>Clear ticks</button>
+  <nav id="tabs" class="tabs" role="tablist" hidden>
+    <button id="tab-list" type="button" role="tab" aria-controls="list" aria-selected="true">Shopping list</button>
+    <button id="tab-meals" type="button" role="tab" aria-controls="meals" aria-selected="false">Meal plan</button>
+  </nav>
 </header>
 <main>
   <p id="days" class="days" hidden></p>
   <p id="message" class="message" hidden></p>
-  <div id="list"></div>
+  <div id="list" role="tabpanel" aria-labelledby="tab-list"></div>
+  <div id="meals" role="tabpanel" aria-labelledby="tab-meals" hidden></div>
   <p id="sent" class="sent" hidden></p>
 </main>
 <script src="app.js"></script>

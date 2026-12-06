@@ -12,6 +12,8 @@
 
 * { box-sizing: border-box; }
 
+[hidden] { display: none !important; }
+
 html { -webkit-text-size-adjust: 100%; }
 
 body {
@@ -26,14 +28,33 @@ body {
   position: sticky;
   top: 0;
   z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: 12px;
   padding: calc(10px + env(safe-area-inset-top)) 16px 10px;
   background: var(--green);
   color: #fff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
 }
+
+.bar-top { display: flex; align-items: center; gap: 12px; }
+
+.tabs { display: flex; margin: 6px -16px -10px; }
+
+.tabs button {
+  flex: 1;
+  min-height: 46px;
+  padding: 0 8px;
+  border: none;
+  border-bottom: 3px solid transparent;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.78);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tabs button[aria-selected="true"] { color: #fff; border-bottom-color: #fff; }
+
+.tabs button:active { background: rgba(255, 255, 255, 0.12); }
 
 .bar-text { flex: 1; min-width: 0; }
 
@@ -68,9 +89,9 @@ main { max-width: 640px; margin: 0 auto; padding: 12px 12px 32px; }
   border: 1px solid var(--line);
 }
 
-.section { margin: 0 0 14px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.section, .day { margin: 0 0 14px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 
-.section h2 {
+.section h2, .day h2 {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
@@ -113,5 +134,36 @@ main { max-width: 640px; margin: 0 auto; padding: 12px 12px 32px; }
 .item span { flex: 1; overflow-wrap: anywhere; }
 
 .item.done span { color: var(--done); text-decoration: line-through; }
+
+.day.today { border-color: var(--green); }
+
+.day .tag {
+  padding: 2px 9px;
+  border-radius: 10px;
+  background: var(--green);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.meal {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+}
+
+.day h2 + .meal { border-top: none; }
+
+.meal-name { flex: none; width: 64px; color: var(--muted); font-size: 15px; font-weight: 600; }
+
+.meal ul { flex: 1; min-width: 0; margin: 0; padding: 0; list-style: none; }
+
+.meal li { overflow-wrap: anywhere; }
+
+.meal li + li { margin-top: 6px; }
+
+.nothing { margin: 0; padding: 10px 14px; color: var(--muted); font-style: italic; }
 
 .sent { margin: 18px 4px 0; color: var(--muted); font-size: 14px; text-align: center; }
