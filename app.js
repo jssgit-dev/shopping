@@ -4,15 +4,21 @@
 // recipeplanner/phone.py: compact JSON, raw deflate, base64url. It is kept in this
 // phone's storage with the ticks, so the page works offline at the store.
 // The link may also hold the meal plan for the list's days, shown on the Meal plan tab.
-// This page makes no network calls of its own.
+// The Recipes tab reads recipes.json, saved by Recipe Planner and uploaded next to this
+// page. It is locked with a passphrase (recipeplanner/recipe_book.py); the page unlocks it
+// here and keeps it on the phone. That file is the page's only network call besides its own files.
 "use strict";
 
 const FORMAT_VERSION = 1;
 const LIST_KEY = "rp.list";
 const TICKS_KEY = "rp.ticks";
 const TAB_KEY = "rp.tab";
+const BOOK_KEY = "rp.book";      // the unlocked recipe book: {v, at, r: [recipe, ...], iv}
+const PASS_KEY = "rp.bookpass";  // its passphrase, so a newer book unlocks by itself
+const BOOK_FILE = "recipes.json";
+const TABS = [["tab-list", "list"], ["tab-meals", "meals"], ["tab-recipes", "recipes"]];
 
-let tab = "list";      // the tab showing: "list" or "meals"
+let tab = "list";      // the tab showing: "list", "meals" or "recipes"
 let listCount = "";    // the header line for each tab
 let mealsCount = "";
 let anyTicked = false;
@@ -160,18 +166,22 @@ function renderMeals(plan) {
 }
 
 function updateHeader() {
-  const meals = tab === "meals";
-  $("title").textContent = meals ? "Meal plan" : "Shopping list";
-  $("count").textContent = meals ? mealsCount : listCount;
-  $("clear").hidden = meals || !anyTicked;
+  $("title").textContent = { list: "Shopping list", meals: "Meal plan", recipes: "Recipes" }[tab];
+  $("count").textContent = { list: listCount, meals: mealsCount, recipes: recipesCount }[tab];
+  $("clear").hidden = tab !== "list" || !anyTicked;
+  // The list's days and sent time belong to the list and the meal plan, not the recipes.
+  $("days").hidden = tab === "recipes" || !$("days").textContent;
+  $("sent").hidden = tab === "recipes" || !$("sent").textContent;
 }
 
 function showTab(name) {
   tab = name;
-  for (const [button, panel] of [["tab-list", "list"], ["tab-meals", "meals"]]) {
+  for (const [button, panel] of TABS) {
     $(button).setAttribute("aria-selected", String(panel === name));
     $(panel).hidden = panel !== name;
   }
+  if (name === "recipes") checkBook();
+  holdScreen(name === "recipes" && openRecipe >= 0 && !!load(BOOK_KEY));
   updateHeader();
 }
 
@@ -182,15 +192,16 @@ function render() {
   $("meals").textContent = "";
   listCount = mealsCount = "";
   anyTicked = false;
+  renderRecipes();
   if (!list) {
-    $("days").hidden = true;
-    $("sent").hidden = true;
-    $("tabs").hidden = true;
-    showTab("list");
-    if ($("message").hidden) {
-      showMessage("No list yet. In Recipe Planner, open the Shopping List tab, click “Send to phone”, " +
-                  "and point your phone's camera at the code.");
-    }
+    $("days").textContent = $("sent").textContent = "";
+    $("tab-meals").hidden = true;
+    const none = document.createElement("p");
+    none.className = "message";
+    none.textContent = "No list yet. In Recipe Planner, open the Shopping List tab, click “Send to phone”, " +
+                       "and point your phone's camera at the code.";
+    root.append(none);
+    showTab(localStorage.getItem(TAB_KEY) === "recipes" ? "recipes" : "list");
     return;
   }
   const stored = load(TICKS_KEY);
@@ -198,9 +209,7 @@ function render() {
   const keys = itemKeys(list);
 
   $("days").textContent = list.t ? `For ${list.t}` : "";
-  $("days").hidden = !list.t;
-  $("sent").textContent = sentText(list.at);
-  $("sent").hidden = !list.at;
+  $("sent").textContent = list.at ? sentText(list.at) : "";
 
   list.s.forEach(([section, items], si) => {
     const box = document.createElement("section");
@@ -240,8 +249,9 @@ function render() {
 
   const plan = planOf(list);
   if (plan) renderMeals(plan);
-  $("tabs").hidden = !plan;
-  showTab(plan && localStorage.getItem(TAB_KEY) === "meals" ? "meals" : "list");
+  $("tab-meals").hidden = !plan;
+  const saved = localStorage.getItem(TAB_KEY);
+  showTab(saved === "recipes" || (saved === "meals" && plan) ? saved : "list");
 }
 
 function updateCounts() {
@@ -262,7 +272,344 @@ function updateCounts() {
   updateHeader();
 }
 
-for (const [button, name] of [["tab-list", "list"], ["tab-meals", "meals"]]) {
+// ---- Recipes tab
+
+let recipesCount = "";
+let bookStatus = "";     // "", "checking", "missing", "offline", "locked", "newer" or "broken"
+let bookChecked = false; // recipes.json is looked for once each time the page opens
+let lockedBook = null;   // the envelope waiting for its passphrase
+let openRecipe = history.state && Number.isInteger(history.state.recipe) ? history.state.recipe : -1;
+let searchText = "";
+let listScroll = 0;
+let wakeLock = null;
+
+const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+// The reverse of recipe_book.lock: PBKDF2-SHA256 key, AES-256-GCM, raw deflate, JSON.
+async function unlockBook(envelope, passphrase) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(passphrase), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", hash: "SHA-256", salt: bytes(envelope.salt), iterations: envelope.iter },
+    base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  const packed = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes(envelope.iv) }, key, bytes(envelope.data));
+  const stream = new Blob([packed]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  const book = JSON.parse(await new Response(stream).text());
+  if (!book || !Array.isArray(book.r)) throw new Error("not a recipe book");
+  return book;
+}
+
+// iv is new with every save in Recipe Planner, so it tells whether recipes.json changed.
+function keepBook(book, envelope, passphrase) {
+  try {
+    save(BOOK_KEY, { ...book, iv: envelope.iv });
+    localStorage.setItem(PASS_KEY, passphrase);
+  } catch (e) {
+    bookStatus = "broken";
+    return;
+  }
+  bookStatus = "";
+  lockedBook = null;
+  renderRecipes();
+}
+
+// Look for a newer recipes.json. The saved book stays usable whatever happens here.
+async function checkBook() {
+  if (bookChecked) return;
+  bookChecked = true;
+  const had = load(BOOK_KEY);
+  bookStatus = "checking";
+  if (!had) renderRecipes();
+  let envelope;
+  try {
+    const response = await fetch(BOOK_FILE, { cache: "no-store" });
+    if (response.status === 404) {
+      bookStatus = had ? "" : "missing";
+      renderRecipes();
+      return;
+    }
+    envelope = await response.json();
+  } catch (e) {
+    bookStatus = had ? "" : "offline";
+    renderRecipes();
+    return;
+  }
+  if (!envelope || typeof envelope.v !== "number" || !envelope.data) {
+    bookStatus = had ? "" : "broken";
+  } else if (envelope.v > FORMAT_VERSION) {
+    bookStatus = "newer";
+  } else if (had && had.iv === envelope.iv) {
+    bookStatus = "";
+  } else {
+    const passphrase = localStorage.getItem(PASS_KEY);
+    if (passphrase) {
+      try {
+        keepBook(await unlockBook(envelope, passphrase), envelope, passphrase);
+        return;
+      } catch (e) {
+        // locked with a new passphrase: ask for it
+      }
+    }
+    lockedBook = envelope;
+    bookStatus = "locked";
+  }
+  renderRecipes();
+}
+
+function note(text) {
+  const p = document.createElement("p");
+  p.className = "message";
+  p.textContent = text;
+  return p;
+}
+
+function unlockForm(hadBook) {
+  const form = document.createElement("form");
+  form.className = "unlock";
+  const label = document.createElement("label");
+  label.htmlFor = "passphrase";
+  label.textContent = hadBook
+    ? "There's a newer recipe book, locked with a different passphrase. Enter the passphrase you chose in Recipe Planner."
+    : "Your recipe book is locked. Enter the passphrase you chose in Recipe Planner (Recipes, “Phone recipe book”).";
+  const input = document.createElement("input");
+  input.id = "passphrase";
+  input.type = "password";
+  input.autocomplete = "current-password";
+  input.required = true;
+  const button = document.createElement("button");
+  button.type = "submit";
+  button.textContent = "Unlock";
+  const error = document.createElement("p");
+  error.className = "error";
+  error.setAttribute("aria-live", "polite");
+  form.append(label, input, button, error);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    button.textContent = "Unlocking…";
+    error.textContent = "";
+    try {
+      keepBook(await unlockBook(lockedBook, input.value), lockedBook, input.value);
+    } catch (e) {
+      error.textContent = "That passphrase didn't open the recipe book. Check it in Recipe Planner and try again.";
+      button.disabled = false;
+      button.textContent = "Unlock";
+      input.select();
+    }
+  });
+  return form;
+}
+
+const fold = (text) => text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+
+function matches(recipe, words) {
+  const text = fold([recipe.n, ...(recipe.t || []), ...(recipe.i || [])].join("\n"));
+  return words.every((w) => text.includes(w));
+}
+
+function recipeLine(recipe, index) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "recipe-row";
+  const name = document.createElement("span");
+  name.className = "recipe-name";
+  name.textContent = (recipe.f ? "★ " : "") + recipe.n;
+  row.append(name);
+  if (recipe.t && recipe.t.length) {
+    const tags = document.createElement("span");
+    tags.className = "recipe-tags";
+    tags.textContent = recipe.t.join(" · ");
+    row.append(tags);
+  }
+  row.addEventListener("click", () => {
+    listScroll = window.scrollY;
+    history.pushState({ recipe: index }, "");
+    showRecipe(index);
+  });
+  return row;
+}
+
+function fillList(book, box) {
+  const words = fold(searchText).split(/\s+/).filter(Boolean);
+  box.textContent = "";
+  let shown = 0;
+  book.r.forEach((recipe, index) => {
+    if (words.length && !matches(recipe, words)) return;
+    box.append(recipeLine(recipe, index));
+    shown += 1;
+  });
+  if (!shown) box.append(note(`No recipes match “${searchText.trim()}”.`));
+  const n = book.r.length;
+  recipesCount = words.length ? `${shown} of ${n} recipes` : `${n} recipe${n === 1 ? "" : "s"}`;
+  updateHeader();
+}
+
+function section(title, list) {
+  const box = document.createElement("section");
+  const head = document.createElement("h3");
+  head.textContent = title;
+  box.append(head, list);
+  return box;
+}
+
+function recipeView(recipe) {
+  const box = document.createElement("article");
+  box.className = "recipe";
+  const back = document.createElement("button");
+  back.type = "button";
+  back.className = "back";
+  back.textContent = "‹ All recipes";
+  back.addEventListener("click", () => history.back());
+  const title = document.createElement("h2");
+  title.textContent = (recipe.f ? "★ " : "") + recipe.n;
+  box.append(back, title);
+  const meta = [recipe.y ? `Serves ${recipe.y}` : "", (recipe.t || []).join(" · ")].filter(Boolean).join("  ·  ");
+  if (meta) {
+    const p = document.createElement("p");
+    p.className = "recipe-meta";
+    p.textContent = meta;
+    box.append(p);
+  }
+  if (recipe.i && recipe.i.length) {
+    const ul = document.createElement("ul");
+    for (const line of recipe.i) {
+      const li = document.createElement("li");
+      li.textContent = line;
+      ul.append(li);
+    }
+    box.append(section("Ingredients", ul));
+  }
+  if (recipe.s && recipe.s.length) {
+    const ol = document.createElement("ol");
+    for (const step of recipe.s) {
+      const li = document.createElement("li");
+      li.textContent = step;
+      ol.append(li);
+    }
+    box.append(section("Steps", ol));
+  }
+  if (recipe.no) {
+    const p = document.createElement("p");
+    p.className = "recipe-notes";
+    p.textContent = recipe.no;
+    box.append(section("Notes", p));
+  }
+  if (recipe.u) {
+    const p = document.createElement("p");
+    p.className = "recipe-source";
+    const a = document.createElement("a");
+    a.href = recipe.u;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    try {
+      a.textContent = new URL(recipe.u).hostname.replace(/^www\./, "");
+    } catch (e) {
+      a.textContent = recipe.u;
+    }
+    p.append("From ", a);
+    box.append(p);
+  }
+  return box;
+}
+
+// Keep the screen on while a recipe is open (where the phone allows it).
+async function holdScreen(on) {
+  try {
+    if (on && !wakeLock && "wakeLock" in navigator && document.visibilityState === "visible") {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch (e) {
+    wakeLock = null;
+  }
+}
+
+function showRecipe(index) {
+  const going = index !== openRecipe;
+  openRecipe = index;
+  renderRecipes();
+  if (going) window.scrollTo(0, index >= 0 ? 0 : listScroll);
+}
+
+function renderRecipes() {
+  const root = $("recipes");
+  root.textContent = "";
+  const book = load(BOOK_KEY);
+  if (bookStatus === "locked") root.append(unlockForm(!!book));
+  if (bookStatus === "newer") {
+    root.append(note("This recipe book came from a newer Recipe Planner. Close this page and open it again to update it."));
+  }
+  if (bookStatus === "broken") {
+    root.append(note(book
+      ? "The newer recipe book couldn't be saved on this phone. The one shown is the last one saved."
+      : "The recipe book couldn't be read. Save it again from Recipe Planner and upload it next to this page."));
+  }
+  const recipe = book && openRecipe >= 0 ? book.r[openRecipe] : null;
+  holdScreen(!!recipe && tab === "recipes");
+  if (!book) {
+    recipesCount = "";
+    const text = {
+      checking: "Looking for your recipe book…",
+      missing: "No recipe book yet. In Recipe Planner, open Recipes, click “Phone recipe book”, save the file " +
+               "and upload it next to this page on GitHub.",
+      offline: "The recipe book hasn't been loaded on this phone yet, and the page can't reach the internet. " +
+               "Try again when you have a signal.",
+    }[bookStatus];
+    if (text) root.append(note(text));
+    updateHeader();
+    return;
+  }
+  if (recipe) {
+    root.append(recipeView(recipe));
+    const n = book.r.length;
+    recipesCount = `${n} recipe${n === 1 ? "" : "s"}`;
+    updateHeader();
+    return;
+  }
+  const search = document.createElement("input");
+  search.type = "search";
+  search.className = "search";
+  search.placeholder = "Search titles, tags and ingredients";
+  search.setAttribute("aria-label", "Search recipes");
+  search.value = searchText;
+  const box = document.createElement("div");
+  box.className = "recipe-list";
+  search.addEventListener("input", () => {
+    searchText = search.value;
+    fillList(book, box);
+  });
+  const foot = document.createElement("p");
+  foot.className = "sent";
+  foot.textContent = book.at ? sentText(book.at).replace("Sent from", "Saved in") + ". " : "";
+  const forget = document.createElement("button");
+  forget.type = "button";
+  forget.className = "link";
+  forget.textContent = "Remove from this phone";
+  forget.addEventListener("click", () => {
+    if (!confirm("Remove the recipe book and its passphrase from this phone? You can unlock it again later.")) return;
+    localStorage.removeItem(BOOK_KEY);
+    localStorage.removeItem(PASS_KEY);
+    bookChecked = false;
+    checkBook();
+    renderRecipes();
+  });
+  foot.append(forget);
+  root.append(search, box, foot);
+  fillList(book, box);
+}
+
+window.addEventListener("popstate", (event) => {
+  const index = event.state && Number.isInteger(event.state.recipe) ? event.state.recipe : -1;
+  showRecipe(index);
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") holdScreen(tab === "recipes" && openRecipe >= 0);
+});
+
+for (const [button, name] of TABS) {
   $(button).addEventListener("click", () => {
     if (tab === name) return;
     localStorage.setItem(TAB_KEY, name);

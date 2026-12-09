@@ -1,9 +1,9 @@
 // Keeps the page on the phone so it opens at the store without a signal.
 // Serves the saved copy at once, and fetches a fresh copy in the background for next time.
-// Change CACHE when the page's files change.
+// Change CACHE when the page's files change. recipes.json is never cached here.
 "use strict";
 
-const CACHE = "rp-phone-2";
+const CACHE = "rp-phone-3";
 const FILES = ["./", "index.html", "app.js", "style.css", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -20,7 +20,10 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const request = event.request;
-  if (request.method !== "GET" || new URL(request.url).origin !== location.origin) return;
+  const url = new URL(request.url);
+  if (request.method !== "GET" || url.origin !== location.origin) return;
+  // The recipe book always comes from the network; the page keeps its own unlocked copy.
+  if (url.pathname.endsWith("/recipes.json")) return;
   event.respondWith(
     caches.open(CACHE).then(async (cache) => {
       const saved = await cache.match(request, { ignoreSearch: true });

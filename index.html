@@ -23,9 +23,10 @@
     </div>
     <button id="clear" type="button" class="clear" hidden>Clear ticks</button>
   </div>
-  <nav id="tabs" class="tabs" role="tablist" hidden>
+  <nav id="tabs" class="tabs" role="tablist">
     <button id="tab-list" type="button" role="tab" aria-controls="list" aria-selected="true">Shopping list</button>
-    <button id="tab-meals" type="button" role="tab" aria-controls="meals" aria-selected="false">Meal plan</button>
+    <button id="tab-meals" type="button" role="tab" aria-controls="meals" aria-selected="false" hidden>Meal plan</button>
+    <button id="tab-recipes" type="button" role="tab" aria-controls="recipes" aria-selected="false">Recipes</button>
   </nav>
 </header>
 <main>
@@ -33,6 +34,7 @@
   <p id="message" class="message" hidden></p>
   <div id="list" role="tabpanel" aria-labelledby="tab-list"></div>
   <div id="meals" role="tabpanel" aria-labelledby="tab-meals" hidden></div>
+  <div id="recipes" role="tabpanel" aria-labelledby="tab-recipes" hidden></div>
   <p id="sent" class="sent" hidden></p>
 </main>
 <script src="app.js"></script>
