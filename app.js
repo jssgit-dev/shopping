@@ -7,6 +7,7 @@
 // The Recipes tab reads recipes.json, saved by Recipe Planner and uploaded next to this
 // page. It is locked with a passphrase (recipeplanner/recipe_book.py); the page unlocks it
 // here and keeps it on the phone. That file is the page's only network call besides its own files.
+// Items typed in on the phone stay on the phone: they are never sent back to Recipe Planner.
 "use strict";
 
 const FORMAT_VERSION = 1;
@@ -16,6 +17,10 @@ const TAB_KEY = "rp.tab";
 const BOOK_KEY = "rp.book";      // the unlocked recipe book: {v, at, r: [recipe, ...], iv}
 const PASS_KEY = "rp.bookpass";  // its passphrase, so a newer book unlocks by itself
 const BOOK_FILE = "recipes.json";
+const ADDED_KEY = "rp.added";    // items added on the phone: [{id, section, text, done}]
+const AISLE_KEY = "rp.aisle";    // the section last picked for an added item
+// Recipe Planner's starting store sections, offered for added items besides the list's own.
+const STORE_SECTIONS = ["Produce", "Meat and Seafood", "Dairy and Eggs", "Bakery", "Pantry", "Frozen", "Other"];
 const TABS = [["tab-list", "list"], ["tab-meals", "meals"], ["tab-recipes", "recipes"]];
 
 let tab = "list";      // the tab showing: "list", "meals" or "recipes"
@@ -96,6 +101,10 @@ async function receive(hash) {
   if (old && oldTicks && oldTicks.id === list.id) {
     const keep = new Set(itemKeys(list).flat());
     ticks = oldTicks.keys.filter((k) => keep.has(k));
+  }
+  if (!old || old.id !== list.id) {
+    // A new trip: items added on the phone and already bought go; the rest carry over.
+    save(ADDED_KEY, addedItems().filter((item) => !item.done));
   }
   save(LIST_KEY, list);
   save(TICKS_KEY, { id: list.id, keys: ticks });
@@ -185,69 +194,172 @@ function showTab(name) {
   updateHeader();
 }
 
-function render() {
+// ---- Items added on the phone
+
+function addedItems() {
+  const items = load(ADDED_KEY);
+  return Array.isArray(items) ? items.filter((i) => i && typeof i.text === "string" && typeof i.section === "string") : [];
+}
+
+function changeAdded(change) {
+  const items = addedItems();
+  change(items);
+  save(ADDED_KEY, items);
+}
+
+// The list's sections first, then the usual store sections it doesn't have.
+function aisles(list) {
+  const names = list ? list.s.map(([name]) => name) : [];
+  return [...names, ...STORE_SECTIONS.filter((name) => !names.includes(name))];
+}
+
+function addForm(list) {
+  const form = document.createElement("form");
+  form.className = "add";
+  const row = document.createElement("div");
+  row.className = "add-row";
+  const input = document.createElement("input");
+  input.id = "add-text";
+  input.type = "text";
+  input.placeholder = "Add an item";
+  input.setAttribute("aria-label", "Item to add");
+  input.maxLength = 200;
+  input.autocomplete = "off";
+  input.enterKeyHint = "done";
+  const button = document.createElement("button");
+  button.type = "submit";
+  button.textContent = "Add";
+  row.append(input, button);
+  const where = document.createElement("label");
+  where.className = "add-where";
+  const pick = document.createElement("select");
+  pick.id = "add-section";
+  const choices = aisles(list);
+  for (const name of choices) pick.append(new Option(name, name));
+  const last = localStorage.getItem(AISLE_KEY);
+  pick.value = choices.includes(last) ? last : "Other";
+  pick.addEventListener("change", () => localStorage.setItem(AISLE_KEY, pick.value));
+  where.append("in ", pick);
+  form.append(row, where);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = input.value.trim().replace(/\s+/g, " ");
+    if (!text) return;
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    changeAdded((items) => items.push({ id, section: pick.value, text, done: false }));
+    renderList();
+    $("add-text").focus();
+  });
+  return form;
+}
+
+function addedRow(item) {
+  const row = document.createElement("div");
+  row.className = "item added";
+  row.classList.toggle("done", item.done);
+  const label = document.createElement("label");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = item.done;
+  const span = document.createElement("span");
+  span.textContent = item.text;
+  box.addEventListener("change", () => {
+    changeAdded((items) => items.forEach((i) => { if (i.id === item.id) i.done = box.checked; }));
+    row.classList.toggle("done", box.checked);
+    updateCounts();
+  });
+  label.append(box, span);
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "remove";
+  remove.textContent = "×";
+  remove.setAttribute("aria-label", `Remove ${item.text}`);
+  remove.addEventListener("click", () => {
+    changeAdded((items) => { const at = items.findIndex((i) => i.id === item.id); if (at >= 0) items.splice(at, 1); });
+    renderList();
+  });
+  row.append(label, remove);
+  return row;
+}
+
+function sectionBox(name) {
+  const box = document.createElement("section");
+  box.className = "section";
+  const head = document.createElement("h2");
+  const title = document.createElement("span");
+  title.textContent = name;
+  const left = document.createElement("span");
+  left.className = "left";
+  head.append(title, left);
+  box.append(head);
+  return box;
+}
+
+// The shopping list panel: the add box, then each section with the list's items and the phone's.
+function renderList() {
   const list = load(LIST_KEY);
   const root = $("list");
   root.textContent = "";
-  $("meals").textContent = "";
-  listCount = mealsCount = "";
-  anyTicked = false;
-  renderRecipes();
-  if (!list) {
-    $("days").textContent = $("sent").textContent = "";
-    $("tab-meals").hidden = true;
+  const added = addedItems();
+  if (!list && !added.length) {
     const none = document.createElement("p");
     none.className = "message";
     none.textContent = "No list yet. In Recipe Planner, open the Shopping List tab, click “Send to phone”, " +
-                       "and point your phone's camera at the code.";
+                       "and point your phone's camera at the code. You can also add items here yourself.";
     root.append(none);
-    showTab(localStorage.getItem(TAB_KEY) === "recipes" ? "recipes" : "list");
-    return;
   }
-  const stored = load(TICKS_KEY);
+  root.append(addForm(list));
+
+  const stored = list && load(TICKS_KEY);
   const ticks = new Set(stored && stored.id === list.id ? stored.keys : []);
-  const keys = itemKeys(list);
+  const keys = list ? itemKeys(list) : [];
+  const sections = list ? list.s.map(([name, items], si) => [name, items, keys[si]]) : [];
+  const order = aisles(list);
+  for (const item of added) {
+    if (!sections.some(([name]) => name === item.section)) sections.push([item.section, [], []]);
+  }
+  const rank = (name) => (order.includes(name) ? order.indexOf(name) : order.length);
+  sections.sort((a, b) => rank(a[0]) - rank(b[0]));
 
-  $("days").textContent = list.t ? `For ${list.t}` : "";
-  $("sent").textContent = list.at ? sentText(list.at) : "";
-
-  list.s.forEach(([section, items], si) => {
-    const box = document.createElement("section");
-    box.className = "section";
-    const head = document.createElement("h2");
-    const name = document.createElement("span");
-    name.textContent = section;
-    const left = document.createElement("span");
-    left.className = "left";
-    head.append(name, left);
-    box.append(head);
+  for (const [name, items, itemKeysHere] of sections) {
+    const box = sectionBox(name);
     items.forEach((text, ii) => {
-      const key = keys[si][ii];
+      const key = itemKeysHere[ii];
       const label = document.createElement("label");
       label.className = "item";
-      const box2 = document.createElement("input");
-      box2.type = "checkbox";
-      box2.checked = ticks.has(key);
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.checked = ticks.has(key);
       const span = document.createElement("span");
       span.textContent = text;
-      label.classList.toggle("done", box2.checked);
-      box2.addEventListener("change", () => {
+      label.classList.toggle("done", check.checked);
+      check.addEventListener("change", () => {
         const now = load(TICKS_KEY) || { id: list.id, keys: [] };
         const set = new Set(now.id === list.id ? now.keys : []);
-        if (box2.checked) set.add(key);
+        if (check.checked) set.add(key);
         else set.delete(key);
         save(TICKS_KEY, { id: list.id, keys: [...set] });
-        label.classList.toggle("done", box2.checked);
+        label.classList.toggle("done", check.checked);
         updateCounts();
       });
-      label.append(box2, span);
+      label.append(check, span);
       box.append(label);
     });
+    for (const item of added) if (item.section === name) box.append(addedRow(item));
     root.append(box);
-  });
+  }
   updateCounts();
+}
 
-  const plan = planOf(list);
+function render() {
+  const list = load(LIST_KEY);
+  $("meals").textContent = "";
+  mealsCount = "";
+  renderRecipes();
+  renderList();
+  $("days").textContent = list && list.t ? `For ${list.t}` : "";
+  $("sent").textContent = list && list.at ? sentText(list.at) : "";
+  const plan = list && planOf(list);
   if (plan) renderMeals(plan);
   $("tab-meals").hidden = !plan;
   const saved = localStorage.getItem(TAB_KEY);
@@ -622,6 +734,7 @@ $("clear").addEventListener("click", () => {
   if (!confirm("Untick every item on the list?")) return;
   const list = load(LIST_KEY);
   save(TICKS_KEY, { id: list ? list.id : "", keys: [] });
+  changeAdded((items) => items.forEach((i) => { i.done = false; }));
   render();
 });
 

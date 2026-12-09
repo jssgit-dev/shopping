@@ -3,7 +3,7 @@
 // Change CACHE when the page's files change. recipes.json is never cached here.
 "use strict";
 
-const CACHE = "rp-phone-3";
+const CACHE = "rp-phone-4";
 const FILES = ["./", "index.html", "app.js", "style.css", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", (event) => {
