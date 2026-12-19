@@ -4,9 +4,13 @@
 // recipeplanner/phone.py: compact JSON, raw deflate, base64url. It is kept in this
 // phone's storage with the ticks, so the page works offline at the store.
 // The link may also hold the meal plan for the list's days, shown on the Meal plan tab.
+// "Sync plan to phone" in Recipe Planner uploads plan.json next to this page: the meals from
+// 2 days ago to 7 days ahead, locked with the recipe book's passphrase. The Meal plan tab
+// shows whichever plan is newer, the synced one or the list's.
 // The Recipes tab reads recipes.json, saved by Recipe Planner and uploaded next to this
 // page. It is locked with a passphrase (recipeplanner/recipe_book.py); the page unlocks it
-// here and keeps it on the phone. That file is the page's only network call besides its own files.
+// here and keeps it on the phone. That file and plan.json are the page's only network calls
+// besides its own files.
 // Items typed in on the phone stay on the phone: they are never sent back to Recipe Planner.
 "use strict";
 
@@ -19,6 +23,8 @@ const PASS_KEY = "rp.bookpass";  // its passphrase, so a newer book unlocks by i
 const BOOK_FILE = "recipes.json";
 const ADDED_KEY = "rp.added";    // items added on the phone: [{id, section, text, done}]
 const AISLE_KEY = "rp.aisle";    // the section last picked for an added item
+const PLAN_FILE = "plan.json";
+const PLAN_KEY = "rp.plan";      // the synced meal plan, unlocked: {v, at, p, iv}
 // Recipe Planner's starting store sections, offered for added items besides the list's own.
 const STORE_SECTIONS = ["Produce", "Meat and Seafood", "Dairy and Eggs", "Bakery", "Pantry", "Frozen", "Other"];
 const TABS = [["tab-list", "list"], ["tab-meals", "meals"], ["tab-recipes", "recipes"]];
@@ -27,6 +33,12 @@ let tab = "list";      // the tab showing: "list", "meals" or "recipes"
 let listCount = "";    // the header line for each tab
 let mealsCount = "";
 let anyTicked = false;
+let listDays = "";     // "For Mon, Dec 14 – …" and "Sent from …" under the header, per tab
+let listSent = "";
+let planDays = "";
+let planSent = "";
+let planStatus = "";   // "" or "locked": plan.json is there, but this phone's passphrase doesn't open it
+let planChecked = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -174,13 +186,74 @@ function renderMeals(plan) {
   mealsCount = `${n} day${n === 1 ? "" : "s"} · ${count} meal${count === 1 ? "" : "s"}`;
 }
 
+// The plan to show: the synced plan.json or the plan that came with the list, whichever was
+// sent last. {days, synced, at, t}, or null when there's neither.
+function currentPlan(list) {
+  const synced = load(PLAN_KEY);
+  const fromList = list && Array.isArray(list.p) ? list : null;
+  const pick = synced && (!fromList || (synced.at || "") > (fromList.at || "")) ? synced : fromList;
+  const days = pick && planOf(pick);
+  if (!days) return null;
+  return { days, synced: pick === synced, at: pick.at || "", t: pick === synced ? "" : pick.t || "" };
+}
+
+// Fills the Meal plan tab. Returns whether it has anything to show.
+function renderPlan() {
+  const plan = currentPlan(load(LIST_KEY));
+  $("meals").textContent = "";
+  mealsCount = "";
+  if (planStatus === "locked") {
+    $("meals").append(note("Your synced meal plan is locked. Open Recipes and unlock the recipe book with the " +
+                           "passphrase you chose in Recipe Planner; the plan opens with it."));
+  }
+  if (plan) renderMeals(plan.days);
+  planDays = plan && plan.t ? `For ${plan.t}` : "";
+  planSent = !plan || !plan.at ? "" : plan.synced ? sentText(plan.at).replace("Sent from", "Synced from") : sentText(plan.at);
+  const any = !!plan || planStatus === "locked";
+  $("tab-meals").hidden = !any;
+  return any;
+}
+
+// Look for a newer plan.json. The saved plan stays usable whatever happens here.
+async function checkPlan() {
+  if (planChecked) return;
+  planChecked = true;
+  let envelope;
+  try {
+    const response = await fetch(PLAN_FILE, { cache: "no-store" });
+    if (!response.ok) return;
+    envelope = await response.json();
+  } catch (e) {
+    return;  // offline: keep the saved plan
+  }
+  if (!envelope || typeof envelope.v !== "number" || envelope.v > FORMAT_VERSION || !envelope.data) return;
+  const had = load(PLAN_KEY);
+  if (had && had.iv === envelope.iv && planStatus !== "locked") return;
+  const passphrase = localStorage.getItem(PASS_KEY);
+  try {
+    if (!passphrase) throw new Error("no passphrase yet");
+    const plan = await unlockFile(envelope, passphrase);
+    if (!plan || !Array.isArray(plan.p)) return;
+    save(PLAN_KEY, { ...plan, iv: envelope.iv });
+    planStatus = "";
+  } catch (e) {
+    planStatus = "locked";
+  }
+  if (!renderPlan() && tab === "meals") showTab("list");
+  else updateHeader();
+}
+
 function updateHeader() {
   $("title").textContent = { list: "Shopping list", meals: "Meal plan", recipes: "Recipes" }[tab];
   $("count").textContent = { list: listCount, meals: mealsCount, recipes: recipesCount }[tab];
   $("clear").hidden = tab !== "list" || !anyTicked;
-  // The list's days and sent time belong to the list and the meal plan, not the recipes.
-  $("days").hidden = tab === "recipes" || !$("days").textContent;
-  $("sent").hidden = tab === "recipes" || !$("sent").textContent;
+  // The days and sent time belong to the list or the plan, not the recipes.
+  const days = { list: listDays, meals: planDays, recipes: "" }[tab];
+  const sent = { list: listSent, meals: planSent, recipes: "" }[tab];
+  $("days").textContent = days;
+  $("days").hidden = !days;
+  $("sent").textContent = sent;
+  $("sent").hidden = !sent;
 }
 
 function showTab(name) {
@@ -353,15 +426,11 @@ function renderList() {
 
 function render() {
   const list = load(LIST_KEY);
-  $("meals").textContent = "";
-  mealsCount = "";
   renderRecipes();
   renderList();
-  $("days").textContent = list && list.t ? `For ${list.t}` : "";
-  $("sent").textContent = list && list.at ? sentText(list.at) : "";
-  const plan = list && planOf(list);
-  if (plan) renderMeals(plan);
-  $("tab-meals").hidden = !plan;
+  listDays = list && list.t ? `For ${list.t}` : "";
+  listSent = list && list.at ? sentText(list.at) : "";
+  const plan = renderPlan();
   const saved = localStorage.getItem(TAB_KEY);
   showTab(saved === "recipes" || (saved === "meals" && plan) ? saved : "list");
 }
@@ -398,14 +467,19 @@ let wakeLock = null;
 const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 
 // The reverse of recipe_book.lock: PBKDF2-SHA256 key, AES-256-GCM, raw deflate, JSON.
-async function unlockBook(envelope, passphrase) {
+// Used for recipes.json and plan.json.
+async function unlockFile(envelope, passphrase) {
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(passphrase), "PBKDF2", false, ["deriveKey"]);
   const key = await crypto.subtle.deriveKey(
     { name: "PBKDF2", hash: "SHA-256", salt: bytes(envelope.salt), iterations: envelope.iter },
     base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
   const packed = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes(envelope.iv) }, key, bytes(envelope.data));
   const stream = new Blob([packed]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-  const book = JSON.parse(await new Response(stream).text());
+  return JSON.parse(await new Response(stream).text());
+}
+
+async function unlockBook(envelope, passphrase) {
+  const book = await unlockFile(envelope, passphrase);
   if (!book || !Array.isArray(book.r)) throw new Error("not a recipe book");
   return book;
 }
@@ -422,6 +496,10 @@ function keepBook(book, envelope, passphrase) {
   bookStatus = "";
   lockedBook = null;
   renderRecipes();
+  if (planStatus === "locked") {  // the plan is locked with the same passphrase
+    planChecked = false;
+    checkPlan();
+  }
 }
 
 // Look for a newer recipes.json. The saved book stays usable whatever happens here.
@@ -718,7 +796,10 @@ window.addEventListener("popstate", (event) => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") holdScreen(tab === "recipes" && openRecipe >= 0);
+  if (document.visibilityState !== "visible") return;
+  holdScreen(tab === "recipes" && openRecipe >= 0);
+  planChecked = false;  // coming back to the page: look for a newer synced plan
+  checkPlan();
 });
 
 for (const [button, name] of TABS) {
@@ -746,6 +827,7 @@ async function start() {
     history.replaceState(null, "", location.pathname + location.search);
   }
   render();
+  checkPlan();
 }
 
 window.addEventListener("hashchange", start);
