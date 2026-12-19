@@ -7,10 +7,12 @@
 // "Sync plan to phone" in Recipe Planner uploads plan.json next to this page: the meals from
 // 2 days ago to 7 days ahead, locked with the recipe book's passphrase. The Meal plan tab
 // shows whichever plan is newer, the synced one or the list's.
+// "Sync list to phone" uploads list.json the same way: the shopping list, locked with the same
+// passphrase. It replaces the phone's list like a scanned link; an older one asks first.
 // The Recipes tab reads recipes.json, saved by Recipe Planner and uploaded next to this
 // page. It is locked with a passphrase (recipeplanner/recipe_book.py); the page unlocks it
-// here and keeps it on the phone. That file and plan.json are the page's only network calls
-// besides its own files.
+// here and keeps it on the phone. That file, plan.json and list.json are the page's only
+// network calls besides its own files.
 // Items typed in on the phone stay on the phone: they are never sent back to Recipe Planner.
 "use strict";
 
@@ -25,6 +27,8 @@ const ADDED_KEY = "rp.added";    // items added on the phone: [{id, section, tex
 const AISLE_KEY = "rp.aisle";    // the section last picked for an added item
 const PLAN_FILE = "plan.json";
 const PLAN_KEY = "rp.plan";      // the synced meal plan, unlocked: {v, at, p, iv}
+const LIST_FILE = "list.json";
+const LIST_IV_KEY = "rp.listiv"; // the list.json last taken or turned down (its iv is new each upload)
 // Recipe Planner's starting store sections, offered for added items besides the list's own.
 const STORE_SECTIONS = ["Produce", "Meat and Seafood", "Dairy and Eggs", "Bakery", "Pantry", "Frozen", "Other"];
 const TABS = [["tab-list", "list"], ["tab-meals", "meals"], ["tab-recipes", "recipes"]];
@@ -39,6 +43,8 @@ let planDays = "";
 let planSent = "";
 let planStatus = "";   // "" or "locked": plan.json is there, but this phone's passphrase doesn't open it
 let planChecked = false;
+let listStatus = "";   // "" or "locked": list.json is there, but this phone's passphrase doesn't open it
+let listChecked = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -108,6 +114,14 @@ async function receive(hash) {
   if (old && old.at && list.at && list.at < old.at && old.id !== list.id) {
     if (!confirm("This list is older than the one already on your phone. Replace it?")) return "";
   }
+  takeList(list);
+  localStorage.removeItem(TAB_KEY);  // a new list opens on the shopping list
+  return "";
+}
+
+// Keep a new list, scanned or synced. Ticks are kept for unchanged items when it's the same trip.
+function takeList(list) {
+  const old = load(LIST_KEY);
   const oldTicks = load(TICKS_KEY);
   let ticks = [];
   if (old && oldTicks && oldTicks.id === list.id) {
@@ -120,8 +134,47 @@ async function receive(hash) {
   }
   save(LIST_KEY, list);
   save(TICKS_KEY, { id: list.id, keys: ticks });
-  localStorage.removeItem(TAB_KEY);  // a new list opens on the shopping list
-  return "";
+}
+
+// Look for a newer list.json. The phone's list stays as it is whatever happens here.
+async function checkList() {
+  if (listChecked) return;
+  listChecked = true;
+  let envelope;
+  try {
+    const response = await fetch(LIST_FILE, { cache: "no-store" });
+    if (!response.ok) return;
+    envelope = await response.json();
+  } catch (e) {
+    return;  // offline: keep the phone's list
+  }
+  if (!envelope || typeof envelope.v !== "number" || envelope.v > FORMAT_VERSION || !envelope.data) return;
+  if (localStorage.getItem(LIST_IV_KEY) === envelope.iv && listStatus !== "locked") return;
+  let list;
+  try {
+    const passphrase = localStorage.getItem(PASS_KEY);
+    if (!passphrase) throw new Error("no passphrase yet");
+    list = await unlockFile(envelope, passphrase);
+  } catch (e) {
+    listStatus = "locked";
+    renderList();
+    return;
+  }
+  const wasLocked = listStatus === "locked";
+  listStatus = "";
+  let taken = false;
+  if (list && typeof list.v === "number" && list.v <= FORMAT_VERSION && Array.isArray(list.s)) {
+    const old = load(LIST_KEY);
+    const same = old && old.id === list.id && old.at === list.at;
+    const older = old && old.at && list.at && list.at < old.at;
+    taken = !same && (!older || confirm(`The synced list (${sentText(list.at).replace("Sent from Recipe Planner ", "")}) ` +
+                                        "is older than the list on your phone. Replace it?"));
+    if (taken) takeList({ ...list, synced: true });
+    localStorage.setItem(LIST_IV_KEY, envelope.iv);  // don't ask again about this upload
+  }
+  // Redraw only when something changed, so a half-typed item isn't lost.
+  if (taken) render();
+  else if (wasLocked) renderList();
 }
 
 // The meal plan from the link, [[YYYY-MM-DD, [[meal, [text, ...]], ...]], ...], as
@@ -377,9 +430,13 @@ function renderList() {
   if (!list && !added.length) {
     const none = document.createElement("p");
     none.className = "message";
-    none.textContent = "No list yet. In Recipe Planner, open the Shopping List tab, click “Send to phone”, " +
-                       "and point your phone's camera at the code. You can also add items here yourself.";
+    none.textContent = "No list yet. In Recipe Planner, open the Shopping List tab and click “Sync list to " +
+                       "phone”, then open this page again. You can also add items here yourself.";
     root.append(none);
+  }
+  if (listStatus === "locked") {
+    root.append(note("A synced shopping list is waiting, locked. Open Recipes and unlock the recipe book with " +
+                     "the passphrase you chose in Recipe Planner; the list opens with it."));
   }
   root.append(addForm(list));
 
@@ -429,7 +486,7 @@ function render() {
   renderRecipes();
   renderList();
   listDays = list && list.t ? `For ${list.t}` : "";
-  listSent = list && list.at ? sentText(list.at) : "";
+  listSent = !list || !list.at ? "" : list.synced ? sentText(list.at).replace("Sent from", "Synced from") : sentText(list.at);
   const plan = renderPlan();
   const saved = localStorage.getItem(TAB_KEY);
   showTab(saved === "recipes" || (saved === "meals" && plan) ? saved : "list");
@@ -496,9 +553,13 @@ function keepBook(book, envelope, passphrase) {
   bookStatus = "";
   lockedBook = null;
   renderRecipes();
-  if (planStatus === "locked") {  // the plan is locked with the same passphrase
+  if (planStatus === "locked") {  // the plan and the list are locked with the same passphrase
     planChecked = false;
     checkPlan();
+  }
+  if (listStatus === "locked") {
+    listChecked = false;
+    checkList();
   }
 }
 
@@ -798,8 +859,10 @@ window.addEventListener("popstate", (event) => {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   holdScreen(tab === "recipes" && openRecipe >= 0);
-  planChecked = false;  // coming back to the page: look for a newer synced plan
+  planChecked = false;  // coming back to the page: look for a newer synced plan and list
+  listChecked = false;
   checkPlan();
+  checkList();
 });
 
 for (const [button, name] of TABS) {
@@ -828,6 +891,7 @@ async function start() {
   }
   render();
   checkPlan();
+  checkList();
 }
 
 window.addEventListener("hashchange", start);
